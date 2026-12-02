@@ -2,7 +2,7 @@ app "readeck" {
   edge: true
   statusBar: true
 
-  meta { owl: 18; description: "A Readeck client for a server or an export: lists, labels, search, a reader with pictures, notes and bulk changes. Summary and tidy-up use Claude Code, which sends the text to Anthropic"; version: "2.5.0"; license: "MIT"; category: "news" }
+  meta { owl: 18; description: "A Readeck client for a server or an export: lists, labels, search, a reader with pictures, notes and bulk changes. Summary and tidy-up use Claude Code, which sends the text to Anthropic"; version: "2.6.1"; license: "MIT"; category: "news" }
 
   title: ""
   back: readId != "" || showMenu || showSearch || showAdd || picking || view == "setup" || view == "all" || label != ""
@@ -1062,6 +1062,9 @@ echo ready""") every 1h
   // How far down the open article the reader is scrolled, 0 to 1. The reader scrolls
   // itself (a drag moves this), so the progress bar can follow it continuously.
   state readFrac = 0
+  // How far the reader is pulled up past its end, in dp: let go past `endPullAt` and the
+  // article is marked read and closed.
+  state endPull = 0
   // Whether taps pick bookmarks for a bulk change, and which are picked.
   state picking = false
   state picked = []
@@ -1073,8 +1076,6 @@ echo ready""") every 1h
   state said = ""
   // Whether "test the token" is asking now, so the command runs once and says its answer.
   state connectCheck = false
-  // The server's answer to the change last sent from the phone: {code, ok, out, err}.
-  state opResult = null
   // Whether the "save a link" bar is open: it stays out of the way until asked for.
   state showAdd = false
   // The reader's typography, as the official app's: a font and a spacing, kept per phone.
@@ -1118,12 +1119,11 @@ echo ready""") every 1h
   // One change at a time: `current` is sent, `pending` waits behind it. The command
   // depends on `current` alone, so a second tap can't rewrite or cancel the first; its
   // answer carries the op's own number, so identical answers still count.
-  // The changes that need the Linux side: bulk (many requests at once), import
-  // (a file on disk), and every change while offline (the imported library is
-  // edited on disk alone). The single changes with a server go from the phone,
-  // in the trigger below, so nothing here can come between a tap and the server.
+  // Every change goes through the Linux side: the script journals it before it's sent,
+  // so a fetch can't undo it, and the server's address stays a setting, never part of
+  // a URL the phone builds (which the store's review can't show).
   source ran = cmd(
-    !helpers || current == null || (server != "" && token != "" && (current.mode == "change" || current.mode == "add")) ? "echo idle"
+    !helpers || current == null ? "echo idle"
     : current.mode == "change" ? "owl-readeck change ${sh(server)} ${sh(token)} ${sh(current.id)} ${sh(current.json)} >/dev/null 2>&1; rc=$?; echo ${int(current.n)} $rc; head -1 \"$HOME/.cache/omalauncher/readeck-op.err\" 2>/dev/null; echo @@IDS@@; cat \"$HOME/.cache/omalauncher/readeck-op-failed.txt\" 2>/dev/null"
     : current.mode == "bulk" ? "owl-readeck bulk ${sh(server)} ${sh(token)} ${sh(current.json)} ${sh(toJson(current.ids ?? []))} >/dev/null 2>&1; rc=$?; echo ${int(current.n)} $rc; head -1 \"$HOME/.cache/omalauncher/readeck-op.err\" 2>/dev/null; echo @@IDS@@; cat \"$HOME/.cache/omalauncher/readeck-op-failed.txt\" 2>/dev/null"
     : current.mode == "add" ? "owl-readeck add ${sh(server)} ${sh(token)} ${sh(current.id)} >/dev/null 2>&1; rc=$?; echo ${int(current.n)} $rc; head -1 \"$HOME/.cache/omalauncher/readeck-op.err\" 2>/dev/null; echo @@IDS@@"
@@ -1281,52 +1281,7 @@ echo ready""") every 1h
   on readId {
     readFrac = (find(where, w => w.id == value) ?? {}).f ?? ((all.find(b => b.id == value) ?? {}).prog ?? 0) / 100
     if readFrac >= 1 { readFrac = 0 }
-  }
-
-  // A single change with a server goes out from the phone itself, so no process on
-  // the Linux side can die between the tap and the server: the queue's `current`
-  // says what to send, and the answer lands in `opResult`.
-  on current first {
-    if current != null && !offline {
-      if current.mode == "change" {
-        opResult = post(server + "/api/bookmarks/" + enc(current.id), parseJson(current.json), {Authorization: "Bearer ${token}"}, method: "PATCH")
-      } else if current.mode == "add" {
-        opResult = post(server + "/api/bookmarks", {url: current.id}, {Authorization: "Bearer ${token}"}, method: "POST")
-      }
-    }
-  }
-  // The server's answer: the row's tick or its reason, then the queue moves on.
-  // The optimistic value stays until a quiet sync proves it, as before.
-  on opResult first {
-    if opResult != null && current != null {
-      let op = current
-      sent = remove(sent, "${op.n}")
-      let ids = op.mode == "change" ? [op.id] : []
-      if opResult.ok {
-        saving = reduce(ids, (acc, id) => set(acc, id, max(0, get(acc, id, 0) - 1)), saving)
-        okIds = reduce(ids, (acc, id) => set(acc, id, true), okIds)
-        failed = reduce(ids, (acc, id) => remove(acc, id), failed)
-        retry = reduce(ids, (acc, id) => remove(acc, id), retry)
-        notice = op.mode == "add" ? "link saved" : op.mode == "labelrm" ? "label deleted" : "saved"
-        lastErr = ""
-        lastOpAt = now
-        if op.mode == "add" || op.mode == "labelrm" {
-          if syncing { syncAgain = true } else { fetchN = fetchN + 1 }
-        }
-      } else {
-        let msg = opResult.code == -1 ? "no answer from the server; tap retry" : opResult.code == 401 || opResult.code == 403 ? "the token isn't accepted (${opResult.code})" : opResult.out != null && opResult.out.message != null ? opResult.out.message : opResult.err != null && opResult.err != "" ? opResult.err : "the server answered ${opResult.code}"
-        saving = reduce(ids, (acc, id) => set(acc, id, max(0, get(acc, id, 0) - 1)), saving)
-        okIds = reduce(ids, (acc, id) => remove(acc, id), okIds)
-        failed = reduce(ids, (acc, id) => set(acc, id, msg), failed)
-        override = reduce(ids, (acc, id) => remove(acc, id), override)
-        retry = reduce(ids, (acc, id) => op.mode == "change" ? set(acc, id, {mode: "change", id: id, json: op.json, patch: op.patch}) : remove(acc, id), retry)
-        lastErr = msg
-        notice = ""
-      }
-      current = len(pending) > 0 ? first(pending) : null
-      pending = drop(pending, 1)
-      opResult = null
-    }
+    endPull = 0
   }
 
   // The article's text, as the reader draws it (owl-readeck-read, through the script):
@@ -1402,11 +1357,13 @@ echo ready""") every 1h
   // The title block above the text, the tip under it and the finish button at the end.
   let headH = 12 * lh + 8 + max(1, ceil(len(item.title ?? "") * 24 * cw * 1.08 / readW)) * 24 * lh + (item.authors != "" || item.words != null ? 8 + 12.5 * lh : 0) + (item.desc != "" ? 8 + max(1, ceil(len(item.desc ?? "") * 15 * cw / readW)) * 15 * lh : 0) + 8 + 1
   let tailH = (len(hlList) == 0 ? 11 * lh + 8 + pgap + 6 : 0) + 72 + (screenInset ?? 0)
-  let contentH = 28 + headH + sum(paraH) + len(para) * (pgap + 6) + pgap + 6 + tailH
+  let contentH = 28 + headH + sum(paraH) * 1.02 + len(para) * (pgap + 6) + pgap + 6 + tailH
   // The reader's window: the screen under its 44dp bar and the 2dp progress line.
   let viewH = (screenHeight ?? 800) - 46
   let maxScroll = max(0, contentH - viewH)
   let readPct = len(para) == 0 ? 0 : maxScroll <= 0 ? 100 : clamp(readFrac, 0, 1) * 100
+  // How far past the end a pull must go to mark the article read, in dp.
+  let endPullAt = 110
   let minsLeft = item.mins != null ? ceil(item.mins * (1 - readPct / 100)) : null
   // The label picked (every bookmark with it, archived or not), else the tab's bookmarks;
   // then the words searched for, in the page's facts and in the articles' own text.
@@ -1725,13 +1682,20 @@ echo ready""") every 1h
             if b.note != "" {
               Text { text: "✎"; font: sans; fontSize: 11.5; color: subFg; maxLines: 1 }
             }
+            // Separate pieces: a " · " inside one Text lost its second space on the phone.
             if b.mins != null || b.when != null {
-              Text {
-                text: "${b.mins != null ? "${b.mins}m" : ""}${b.mins != null && b.when != null ? " · " : ""}${b.when != null ? fmtAgo(parseTime(b.when), now) : ""}"
-                font: sans
-                fontSize: 12
-                color: subFg
-                maxLines: 1
+              Row {
+                gap: 5
+                align: center
+                if b.mins != null {
+                  Text { text: "${b.mins}m"; font: sans; fontSize: 12; color: subFg; maxLines: 1 }
+                }
+                if b.mins != null && b.when != null {
+                  Text { text: "·"; font: sans; fontSize: 12; color: subFg; maxLines: 1 }
+                }
+                if b.when != null {
+                  Text { text: fmtAgo(parseTime(b.when), now); font: sans; fontSize: 12; color: subFg; maxLines: 1 }
+                }
               }
             }
             if b.fav {
@@ -2085,10 +2049,31 @@ echo ready""") every 1h
                 animate offset: spring()
                 drag: vertical
                 onDrag: {
-                  if maxScroll > 0 { readFrac = clamp(readFrac - dy / maxScroll, 0, 1) }
+                  // Past the end, a pull up builds `endPull` instead of scrolling.
+                  let over = maxScroll > 0 ? (readFrac - dy / maxScroll - 1) * maxScroll : -dy
+                  if endPull > 0 || (over > 0 && (maxScroll <= 0 || readFrac >= 0.999)) {
+                    let before = endPull
+                    endPull = clamp(endPull - dy, 0, endPullAt + 40)
+                    if before < endPullAt && endPull >= endPullAt { haptic() }
+                    if maxScroll > 0 { readFrac = 1 }
+                  } else if maxScroll > 0 {
+                    readFrac = clamp(readFrac - dy / maxScroll, 0, 1)
+                  }
                 }
                 onDragEnd: {
-                  if maxScroll > 0 {
+                  if endPull >= endPullAt && len(para) > 0 {
+                    if item.prog != 100 {
+                      wants = wants + [toJson({mode: "change", id: item.id, json: "{\"read_progress\":100}", patch: {read_progress: 100}})]
+                    }
+                    where = where.filter(w => w.id != readId)
+                    endPull = 0
+                    haptic()
+                    fromReader = false
+                    readId = ""
+                    confirmId = ""
+                  } else if endPull > 0 {
+                    endPull = 0
+                  } else if maxScroll > 0 {
                     readFrac = clamp(readFrac - vy * 0.35 / maxScroll, 0, 1)
                     where = drop(where.filter(w => w.id != readId), max(0, len(where) - 199)) + [{id: readId, f: readFrac}]
                   }
@@ -2254,24 +2239,49 @@ echo ready""") every 1h
                     height: 64
                     align: center
                     justify: center
-                    if item.prog != 100 {
-                      Column {
-                        padding: [16, 9]
-                        radius: 8 * corners
-                        background: alpha(green, 0.14)
-                        border: 1
-                        borderColor: alpha(green, 0.4)
-                        onTap: {
-                          wants = wants + [toJson({mode: "change", id: item.id, json: "{\"read_progress\":100}", patch: {read_progress: 100}})]
-                          haptic()
-                        }
-                        Text { text: "✓ Finish & Mark Read"; font: sans; fontSize: 13; fontWeight: 600; color: green; maxLines: 1 }
-                      }
-                    } else {
+                    // Unread, the bar over the text has the button; read, this says so.
+                    if item.prog == 100 {
                       Text { text: "✓ Read"; font: sans; fontSize: 13; fontWeight: 600; color: green; maxLines: 1 }
                     }
                   }
                   Spacer { height: screenInset }
+                }
+              }
+            }
+            // The end of the article, on top of the text so the height estimate can't hide it:
+            // a button once you're at the end, and the pull up past it filling the bar.
+            if len(para) > 0 && item.prog != 100 && (endPull > 0 || maxScroll <= 0 || readFrac >= 0.995) {
+              Box {
+                fill: true
+                align: bottom
+                Column {
+                  fill: width
+                  padding: [16, 12, 16, 12 + (screenInset ?? 0)]
+                  gap: 8
+                  background: alpha(background, 0.94)
+                  align: center
+                  Box { height: 1; fill: width; background: hairline }
+                  Box {
+                    fill: width
+                    height: 44
+                    align: center
+                    radius: 8 * corners
+                    background: alpha(green, endPull >= endPullAt ? 0.3 : 0.14)
+                    border: 1
+                    borderColor: alpha(green, 0.45)
+                    onTap: {
+                      wants = wants + [toJson({mode: "change", id: item.id, json: "{\"read_progress\":100}", patch: {read_progress: 100}})]
+                      where = where.filter(w => w.id != readId)
+                      endPull = 0
+                      haptic()
+                      fromReader = false
+                      readId = ""
+                      confirmId = ""
+                    }
+                    Text { text: endPull >= endPullAt ? "✓ Let go to mark read" : "✓ Mark read"; font: sans; fontSize: 14; fontWeight: 600; color: green; maxLines: 1; align: center }
+                  }
+                  Text { text: endPull > 0 && endPull < endPullAt ? "Keep pulling up…" : "or pull up past the end and let go"; font: sans; fontSize: 11.5; color: subFg; maxLines: 1; align: center; fill: width }
+                  Progress { value: clamp(endPull / endPullAt, 0, 1) * 100; height: 3; color: green; track: surfaceBg; radius: 2 }
                 }
               }
             }
